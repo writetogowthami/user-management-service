@@ -1,5 +1,18 @@
 # Local development only. Defaults below are not for production or shared environments.
 services:
+  redis:
+    image: redis:7-alpine
+    container_name: user-management-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
   postgres:
     image: postgres:16-alpine
     container_name: user-management-postgres
@@ -42,12 +55,19 @@ services:
       APP_LOG_FILE: /var/log/app/user-management-service.log
       OTEL_EXPORTER_OTLP_ENDPOINT: http://tempo:4318/v1/traces
       TRACING_SAMPLING_PROBABILITY: ${TRACING_SAMPLING_PROBABILITY:-1.0}
+      # Distributed rate limiting across replicas (falls back to memory if set to memory)
+      APP_RATE_LIMIT_BACKEND: ${APP_RATE_LIMIT_BACKEND:-redis}
+      SPRING_DATA_REDIS_HOST: ${SPRING_DATA_REDIS_HOST:-redis}
+      SPRING_DATA_REDIS_PORT: ${SPRING_DATA_REDIS_PORT:-6379}
+      PROFILE_CACHE_ENABLED: ${PROFILE_CACHE_ENABLED:-true}
     ports:
       - "8080:8080"
     volumes:
       - app_logs:/var/log/app
     depends_on:
       postgres:
+        condition: service_healthy
+      redis:
         condition: service_healthy
       tempo:
         condition: service_started

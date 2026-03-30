@@ -19,17 +19,17 @@ class FilterGuardrailTest {
 
     // Adversarial (negative/invalid configuration)
     @Test
-    void givenNonPositiveRateLimitConfig_whenConstructingFilter_thenThrowsIllegalArgumentException() {
+    void givenNonPositiveRateLimitConfig_whenConstructingInMemoryBackend_thenThrowsIllegalArgumentException() {
         assertThrows(IllegalArgumentException.class, () ->
-                new RateLimitingFilter(meterRegistry, objectMapper, 0, 10, 1, 5000, false, 100));
+                new InMemoryRateLimitBackend(0, 10, 1, 5000, 100));
         assertThrows(IllegalArgumentException.class, () ->
-                new RateLimitingFilter(meterRegistry, objectMapper, 10, -1, 1, 5000, false, 100));
+                new InMemoryRateLimitBackend(10, -1, 1, 5000, 100));
         assertThrows(IllegalArgumentException.class, () ->
-                new RateLimitingFilter(meterRegistry, objectMapper, 10, 10, 0, 5000, false, 100));
+                new InMemoryRateLimitBackend(10, 10, 0, 5000, 100));
         assertThrows(IllegalArgumentException.class, () ->
-                new RateLimitingFilter(meterRegistry, objectMapper, 10, 10, 1, 5000, false, -1));
+                new InMemoryRateLimitBackend(10, 10, 1, 5000, -1));
         assertThrows(IllegalArgumentException.class, () ->
-                new RateLimitingFilter(meterRegistry, objectMapper, 10, 10, 1, 0, false, 100));
+                new InMemoryRateLimitBackend(10, 10, 1, 0, 100));
     }
 
     // Adversarial (negative/invalid configuration)
@@ -43,16 +43,14 @@ class FilterGuardrailTest {
     @Test
     void givenVeryLargeRefillWindow_whenFilteringRequest_thenNoOverflowAndRequestPasses()
             throws ServletException, IOException {
-        RateLimitingFilter filter = new RateLimitingFilter(
-                meterRegistry,
-                objectMapper,
+        InMemoryRateLimitBackend backend = new InMemoryRateLimitBackend(
                 100,
                 100,
                 Long.MAX_VALUE,
                 5000,
-                false,
                 10000
         );
+        RateLimitingFilter filter = new RateLimitingFilter(backend, meterRegistry, objectMapper, false);
 
         MockHttpServletRequest request = new MockHttpServletRequest("POST", "/api/users/check");
         request.setRemoteAddr("127.0.0.1");

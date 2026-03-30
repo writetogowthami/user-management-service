@@ -89,6 +89,7 @@
 
 **Roadmap & Ops**
 - [Production Readiness](#production-readiness)
+- [Failure Modes & Resilience](#failure-modes--resilience)
 - [Production Readiness Evidence](#production-readiness-evidence)
 - [Project Structure](#project-structure)
 - [Troubleshooting](#troubleshooting)
@@ -334,7 +335,7 @@ Request lifecycle:
 - Password hashing through Spring Security `PasswordEncoder`
 - Explicit deny rules for destructive HTTP methods: `DELETE`, `PUT`, `PATCH`
 - JWT secret strength validation (base64 + minimum key length)
-- API-level in-memory rate limiting (chosen for low operational overhead in a single-instance setup; Redis is the intended upgrade path for distributed environments)
+- API rate limiting: in-memory token bucket by default, or **Redis-backed** fixed windows when `APP_RATE_LIMIT_BACKEND=redis` (recommended behind a load balancer)
 - Security headers:
   - `Content-Security-Policy`
   - `X-Frame-Options`
@@ -360,6 +361,7 @@ Request lifecycle:
 - Distributed tracing via OpenTelemetry + Tempo
 - Log aggregation via Loki + Promtail
 - Structured request logging with request-scoped correlation IDs
+- Application logs always go to **stdout** (container-friendly); Loki/Promtail are optional sinks — telemetry export is non-blocking and must not block request threads
 
 ### Testing and Quality
 
@@ -394,6 +396,23 @@ The service includes the following production-oriented controls and operational 
 - Observability (metrics, logs, tracing)
 - CI/CD with security scanning
 - Input validation and error standardization
+- Dependency-aware HTTP status mapping for transient datastore outages (`503` + `Retry-After`), Resilience4j circuit breaker on DB-facing service methods, bounded JDBC/pool/transaction timeouts, optional short-TTL profile read cache with stale-on-error for `GET /api/users/{email}`
+- Kubernetes-style **liveness** vs **readiness** (`/actuator/health/liveness`, `/actuator/health/readiness`), graceful shutdown, and Redis-backed rate limiting in Compose for multi-replica-style deployments
+- **Slow-DB brownout** controls: separate **bulkheads** for reads vs writes, **in-flight API concurrency** cap (503 when saturated), **slow-query logging** (`org.hibernate.SQL_SLOW`), plus circuit-breaker **slow-call** thresholds on `userDb`
+- **Safe retries on create**: optional **`Idempotency-Key`** on `POST /api/users` with payload fingerprint + bounded TTL (Caffeine in-process, or Redis when Redis is configured)
+
+### Failure modes & resilience
+
+| Scenario | Target behavior |
+|---|---|
+| **Postgres unavailable (~minutes)** | `POST /api/users`, `POST /api/users/check`, `POST /api/auth/login` return **503** with `Retry-After` (not generic 500). `GET /api/users/{email}` can return cached **UserResponse** (no secrets) for a short TTL when `PROFILE_CACHE_ENABLED=true` and stale-on-error is allowed. Hikari acquisition, JDBC socket, and transaction timeouts fail fast. Resilience4j **circuit breaker** (`userDb`) opens after repeated failures, short-circuits calls, then half-open probes. **Readiness** fails when the DB is down; **liveness** stays up if the JVM is healthy. |
+| **Slow Postgres / pool brownout (common)** | Threads must not wait unbounded while the app still passes liveness. **Tight pool and JDBC timeouts**, **read vs write bulkheads** (`userDbReads` / `userDbWrites`, fail-fast when full), **`ApiConcurrencyLimiterFilter`** (503 when too many concurrent `/api/**` requests), and **slow SQL logging** surface the failure mode. Circuit breaker counts **slow calls** toward opening. |
+| **Duplicate create after timeout / client retry** | DB **unique constraint** on normalized email remains authoritative (**409**). Clients may send **`Idempotency-Key`** on `POST /api/users`: same key + same body → replay stored **201** or **409**; same key + different body → **422**. Store is bounded-TTL (**Redis** when available, else **Caffeine** per instance). |
+| **Single app instance down** | Data remains in Postgres; JWTs stay valid until expiry. Run **N stateless replicas** behind a load balancer. Use **Redis** rate limiting so limits are not reset on restarts. Prefer **rolling deploys** with `maxUnavailable` small and backward-compatible schema migrations before code rollout. |
+| **Observability stack down** | Metrics/traces/logs export must not block API correctness; OTLP export is async. Rely on **platform/stdout logs** when Loki/Tempo/Grafana are unavailable. In mature ops, **alert on telemetry silence** (e.g. no metrics or logs from the app for N minutes). |
+| **Whole stack / Compose vs prod** | Local Compose uses Docker volumes for Postgres — fine for dev/demo, **not** a production durability model. Production targets: managed or HA Postgres, automated backups and PITR, app replicas across failure domains, externalized secrets, infrastructure as code. |
+
+Flyway migrations run at startup before the app serves traffic; if migrations fail, the process does not become ready.
 
 ### Production Readiness Evidence
 
@@ -411,6 +430,12 @@ The table below maps production-oriented controls to implementation and verifica
 | Security production defaults | Implemented | [`SecurityConfig`](./src/main/java/com/example/usermanagementservice/config/SecurityConfig.java), [`JwtService`](./src/main/java/com/example/usermanagementservice/security/JwtService.java), [`application.properties`](./src/main/resources/application.properties) |
 | Observability hooks (logs/metrics/tracing) | Implemented | [`CorrelationIdFilter`](./src/main/java/com/example/usermanagementservice/logging/CorrelationIdFilter.java), [`RateLimitingFilter`](./src/main/java/com/example/usermanagementservice/security/RateLimitingFilter.java), [`Observability Details`](#observability-details) |
 | Contract safety regression checks | Implemented | [`ApiContractSchemaValidationTest`](./src/test/java/com/example/usermanagementservice/controller/ApiContractSchemaValidationTest.java), [`Test Sequence Map`](#test-sequence-map) |
+| Transient DB / CB → HTTP 503 + `Retry-After` | Implemented | [`GlobalExceptionHandler`](./src/main/java/com/example/usermanagementservice/exception/GlobalExceptionHandler.java), [`TransientDatabaseFailureDetector`](./src/main/java/com/example/usermanagementservice/exception/TransientDatabaseFailureDetector.java), [`TransientDatabaseFailureDetectorTest`](./src/test/java/com/example/usermanagementservice/exception/TransientDatabaseFailureDetectorTest.java) |
+| Circuit breaker on DB service layer | Implemented | [`UserService`](./src/main/java/com/example/usermanagementservice/service/UserService.java) (`@CircuitBreaker`), `application.properties` (`resilience4j.circuitbreaker.instances.userDb`) |
+| Liveness/readiness probe split | Implemented | `application.properties` (`management.endpoint.health.probes.enabled`, health groups), [`SecurityConfig`](./src/main/java/com/example/usermanagementservice/config/SecurityConfig.java) (`/actuator/health/**`) |
+| Redis vs memory rate limiting | Implemented | [`RateLimitBackendConfiguration`](./src/main/java/com/example/usermanagementservice/config/RateLimitBackendConfiguration.java), [`docker-compose.yml`](./docker-compose.yml) |
+| Bulkheads + backpressure → 503 | Implemented | [`UserService`](./src/main/java/com/example/usermanagementservice/service/UserService.java) (`@Bulkhead`), [`ApiConcurrencyLimiterFilter`](./src/main/java/com/example/usermanagementservice/security/ApiConcurrencyLimiterFilter.java), [`GlobalExceptionHandler`](./src/main/java/com/example/usermanagementservice/exception/GlobalExceptionHandler.java) (`BulkheadFullException`), `application.properties` (`resilience4j.bulkhead.*`, `app.backpressure.*`) |
+| Create-user idempotency (`Idempotency-Key`) | Implemented | [`CreateUserIdempotencyService`](./src/main/java/com/example/usermanagementservice/idempotency/CreateUserIdempotencyService.java), [`UserControllerIntegrationTest`](./src/test/java/com/example/usermanagementservice/controller/UserControllerIntegrationTest.java), [`CreateUserIdempotencyServiceTest`](./src/test/java/com/example/usermanagementservice/idempotency/CreateUserIdempotencyServiceTest.java) |
 
 Checklist relevance to this implementation:
 
@@ -422,14 +447,16 @@ Checklist relevance to this implementation:
 ```text
 src/main/java/com/example/usermanagementservice/
 ├── controller/     # REST APIs and routing
-├── config/         # Security and framework configuration
+├── config/         # Security, cache, optional Redis, rate-limit backends
 ├── dto/            # API request/response contracts
+├── exception/      # API errors + transient DB classification
 ├── logging/        # Correlation ID and structured logging
 ├── mapper/         # MapStruct DTO <-> entity mapping
 ├── model/          # JPA entities
 ├── repository/     # Data access layer
-├── security/       # JWT + rate limiting
-└── service/        # Business logic
+├── security/       # JWT, rate limiting, API concurrency gate
+├── idempotency/    # Create-user idempotency store + fingerprinting
+└── service/        # Business logic, profile read + degradation
 
 src/main/resources/
 ├── db/migration/   # Flyway migrations
@@ -451,7 +478,7 @@ src/main/resources/
 | Endpoint | Method | Authentication | Description |
 |---|---|---|---|
 | `/api/auth/login` | `POST` | `Not required` | Login |
-| `/api/users` | `POST` | `Not required` | Create user |
+| `/api/users` | `POST` | `Not required` | Create user (optional header `Idempotency-Key` for retry-safe creates) |
 | `/api/users/check` | `POST` | `Not required` | Validate credentials |
 | `/api/users/{email}` | `GET` | `Required` | Get profile |
 
@@ -464,7 +491,9 @@ Failure contract:
 | Authenticated but forbidden action | `403` | Reject request due to authorization policy |
 | Missing resource | `404` | Return standardized not found payload |
 | Duplicate email create attempt | `409` | Reject create and preserve uniqueness |
+| Same `Idempotency-Key` reused with a different JSON body | `422` | Reject to prevent ambiguous retry semantics |
 | Rate limit exceeded | `429` | Throttle request with standardized response |
+| Transient datastore outage / circuit open / bulkhead full / concurrency gate | `503` | Dependency or capacity saturation; includes `Retry-After` (seconds) where applicable |
 | Unhandled server failure | `500` | Return standardized internal error payload |
 
 ### Authentication
@@ -487,6 +516,7 @@ Failure contract:
 ### Create User
 
 - Endpoint: `POST /api/users`
+- Optional header: `Idempotency-Key` (client-generated, ≤128 chars). Same key + same body replays the prior **201** or **409** within the configured TTL; same key + different body returns **422**.
 - Request:
 
 ```json
@@ -502,6 +532,8 @@ Failure contract:
   - `201`: `{"message":"added"}`
   - `400`: error payload (`message`, `status`, `timestamp`) for validation failure or malformed payload
   - `409`: error payload (`message`, `status`, `timestamp`) for duplicate email
+  - `422`: error payload if `Idempotency-Key` was already used with a different request body
+  - `503`: capacity or dependency saturation (e.g. bulkhead, concurrency limiter, DB outage); may include `Retry-After`
 
 ### Validate Credentials
 
@@ -782,14 +814,15 @@ Primary test classes by scope:
 ## Scalability Considerations
 
 - Stateless JWT authentication enables horizontal scaling of the application layer
-- Rate limiting is currently in-memory and can be replaced with Redis for distributed enforcement
+- Rate limiting supports **Redis** (`APP_RATE_LIMIT_BACKEND=redis`) for consistent limits across replicas; in-memory remains the default for single-node runs
 - Database access is optimized with indexing for high-frequency email lookups
 
 ---
 
 ## Trade-offs
 
-- In-memory rate limiting is used for implementation simplicity over distributed accuracy
+- In-memory rate limiting is the default for simplicity; Redis adds a dependency but matches multi-instance deployments
+- Optional **profile read cache** trades strict read-after-write freshness for resilience on `GET /api/users/{email}` only (non-sensitive fields); auth and credential checks are never cached
 - H2 is used for fast development iteration, while PostgreSQL remains the production source of truth
 
 ### Optimization & Trade-offs in Production
@@ -804,7 +837,7 @@ Primary test classes by scope:
 
 ## Non-Goals
 
-- Distributed rate limiting (currently in-memory by design)
+- Full CDN/edge rate limiting (API gateway / WAF is the right layer for that)
 - Multi-tenancy
 - External identity provider integration (OAuth2 / SSO)
 
@@ -865,7 +898,6 @@ Each ADR includes:
 
 ## Future Roadmap
 
-- Introduce Redis for distributed rate limiting and caching
 - Add refresh token support for session lifecycle management
 - Expand authorization to role-based access control (RBAC)
 - Introduce API versioning when required for client compatibility

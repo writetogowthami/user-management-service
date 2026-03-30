@@ -3,6 +3,8 @@ package com.example.usermanagementservice.service;
 import com.example.usermanagementservice.exception.DuplicateEmailException;
 import com.example.usermanagementservice.model.User;
 import com.example.usermanagementservice.repository.UserRepository;
+import io.github.resilience4j.bulkhead.annotation.Bulkhead;
+import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -14,6 +16,7 @@ import java.util.Locale;
 import java.util.Optional;
 
 @Service
+@CircuitBreaker(name = "userDb")
 public class UserService {
     private final UserRepository repository;
     private final PasswordEncoder passwordEncoder;
@@ -25,7 +28,8 @@ public class UserService {
         this.meterRegistry = meterRegistry;
     }
 
-    @Transactional(readOnly = true)
+    @Bulkhead(name = "userDbReads")
+    @Transactional(readOnly = true, timeout = 3)
     public boolean isUserValid(String email, String rawPassword) {
         if (rawPassword == null || rawPassword.isBlank()) {
             return false;
@@ -37,7 +41,8 @@ public class UserService {
                 .orElse(false);
     }
 
-    @Transactional
+    @Bulkhead(name = "userDbWrites")
+    @Transactional(timeout = 5)
     public User saveUser(User user) {
         if (user == null) {
             throw new IllegalArgumentException("user must not be null");
@@ -62,7 +67,8 @@ public class UserService {
         }
     }
 
-    @Transactional(readOnly = true)
+    @Bulkhead(name = "userDbReads")
+    @Transactional(readOnly = true, timeout = 3)
     public Optional<User> findByEmail(String email) {
         return recordDbLatency("find_by_email", () -> repository.findByEmail(normalizeEmail(email)));
     }

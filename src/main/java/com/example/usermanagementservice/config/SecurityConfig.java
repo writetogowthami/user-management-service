@@ -1,5 +1,6 @@
 package com.example.usermanagementservice.config;
 
+import com.example.usermanagementservice.security.ApiConcurrencyLimiterFilter;
 import com.example.usermanagementservice.security.JwtAuthenticationFilter;
 import com.example.usermanagementservice.security.RateLimitingFilter;
 import com.example.usermanagementservice.security.RequestSizeLimitFilter;
@@ -13,8 +14,6 @@ import org.springframework.security.config.annotation.authentication.configurati
 import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
-import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
-import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 
@@ -22,6 +21,7 @@ import org.springframework.security.web.authentication.UsernamePasswordAuthentic
 @EnableMethodSecurity
 public class SecurityConfig {
     private final JwtAuthenticationFilter jwtAuthenticationFilter;
+    private final ApiConcurrencyLimiterFilter apiConcurrencyLimiterFilter;
     private final RateLimitingFilter rateLimitingFilter;
     private final RequestSizeLimitFilter requestSizeLimitFilter;
     private final RestAuthenticationEntryPoint restAuthenticationEntryPoint;
@@ -29,21 +29,18 @@ public class SecurityConfig {
 
     public SecurityConfig(
             JwtAuthenticationFilter jwtAuthenticationFilter,
+            ApiConcurrencyLimiterFilter apiConcurrencyLimiterFilter,
             RateLimitingFilter rateLimitingFilter,
             RequestSizeLimitFilter requestSizeLimitFilter,
             RestAuthenticationEntryPoint restAuthenticationEntryPoint,
             RestAccessDeniedHandler restAccessDeniedHandler
     ) {
         this.jwtAuthenticationFilter = jwtAuthenticationFilter;
+        this.apiConcurrencyLimiterFilter = apiConcurrencyLimiterFilter;
         this.rateLimitingFilter = rateLimitingFilter;
         this.requestSizeLimitFilter = requestSizeLimitFilter;
         this.restAuthenticationEntryPoint = restAuthenticationEntryPoint;
         this.restAccessDeniedHandler = restAccessDeniedHandler;
-    }
-
-    @Bean
-    public PasswordEncoder passwordEncoder() {
-        return new BCryptPasswordEncoder();
     }
 
     @Bean
@@ -76,14 +73,16 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.PUT, "/**").denyAll()
                         .requestMatchers(HttpMethod.PATCH, "/**").denyAll()
                         .requestMatchers("/", "/index.html", "/css/**", "/js/**").permitAll()
-                        .requestMatchers("/actuator/health", "/actuator/info", "/actuator/prometheus").permitAll()
+                        .requestMatchers("/actuator/health", "/actuator/health/**", "/actuator/info", "/actuator/prometheus")
+                        .permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/auth/login").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/users", "/api/users/check").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/users/**").authenticated()
                         .anyRequest().authenticated()
                 )
                 .addFilterBefore(requestSizeLimitFilter, UsernamePasswordAuthenticationFilter.class)
-                .addFilterAfter(rateLimitingFilter, RequestSizeLimitFilter.class)
+                .addFilterAfter(apiConcurrencyLimiterFilter, RequestSizeLimitFilter.class)
+                .addFilterAfter(rateLimitingFilter, ApiConcurrencyLimiterFilter.class)
                 .addFilterAfter(jwtAuthenticationFilter, RateLimitingFilter.class);
 
         return http.build();

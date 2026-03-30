@@ -1,6 +1,6 @@
 package com.example.usermanagementservice.config;
 
-import com.example.usermanagementservice.repository.UserRepository;
+import com.example.usermanagementservice.service.UserService;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
@@ -13,15 +13,10 @@ import java.util.Locale;
 
 @Configuration
 public class UserDetailsConfig {
-    private final UserRepository repository;
-
-    public UserDetailsConfig(UserRepository repository) {
-        this.repository = repository;
-    }
 
     @Bean
-    public UserDetailsService userDetailsService() {
-        return username -> repository.findByEmail(username.trim().toLowerCase(Locale.ROOT))
+    public UserDetailsService userDetailsService(UserService userService) {
+        return username -> userService.findByEmail(username.trim().toLowerCase(Locale.ROOT))
                 .map(user -> buildUserDetails(user.getEmail(), user.getPassword()))
                 .orElseThrow(() -> new UsernameNotFoundException("user not found"));
     }

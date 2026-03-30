@@ -1,5 +1,6 @@
 package com.example.usermanagementservice.controller;
 
+import com.example.usermanagementservice.repository.UserRepository;
 import com.example.usermanagementservice.support.PostgresContainerTestBase;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -20,6 +21,7 @@ import org.springframework.test.web.servlet.MvcResult;
 import javax.crypto.SecretKey;
 import java.time.Instant;
 import java.util.Date;
+import java.util.UUID;
 
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
@@ -27,6 +29,8 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -46,6 +50,8 @@ class UserControllerIntegrationTest extends PostgresContainerTestBase {
     private MockMvc mockMvc;
     @Autowired
     private ObjectMapper objectMapper;
+    @Autowired
+    private UserRepository userRepository;
 
     // Happy path
     @Test
@@ -596,6 +602,74 @@ class UserControllerIntegrationTest extends PostgresContainerTestBase {
     }
 
     // Adversarial
+    @Test
+    void givenIdempotencyKey_whenCreateTwiceWithSameBody_thenReplayedResponseAndSingleUserRow() throws Exception {
+        String payload = """
+                {
+                  "firstName": "Idem",
+                  "lastName": "User",
+                  "email": "idem-retry@example.com",
+                  "password": "password123"
+                }
+                """;
+
+        MvcResult first = mockMvc.perform(post("/api/users")
+                        .header("Idempotency-Key", "client-req-idem-1")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.message").value("added"))
+                .andReturn();
+
+        MvcResult second = mockMvc.perform(post("/api/users")
+                        .header("Idempotency-Key", "client-req-idem-1")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.message").value("added"))
+                .andReturn();
+
+        assertEquals(first.getResponse().getContentAsString(), second.getResponse().getContentAsString());
+        assertEquals(1, userRepository.findAll().stream()
+                .filter(u -> "idem-retry@example.com".equalsIgnoreCase(u.getEmail()))
+                .count());
+    }
+
+    @Test
+    void givenIdempotencyKey_whenReusedWithDifferentBody_thenReturns422() throws Exception {
+        String suffix = UUID.randomUUID().toString().replace("-", "");
+        String idemKey = "same-key-conflict-" + suffix;
+        String emailA = "idem-a-" + suffix + "@example.com";
+        String emailB = "idem-b-" + suffix + "@example.com";
+
+        mockMvc.perform(post("/api/users")
+                        .header("Idempotency-Key", idemKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format("""
+                                {
+                                  "firstName": "Aa",
+                                  "lastName": "One",
+                                  "email": "%s",
+                                  "password": "password123"
+                                }
+                                """, emailA)))
+                .andExpect(status().isCreated());
+
+        mockMvc.perform(post("/api/users")
+                        .header("Idempotency-Key", idemKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format("""
+                                {
+                                  "firstName": "Bb",
+                                  "lastName": "Two",
+                                  "email": "%s",
+                                  "password": "password123"
+                                }
+                                """, emailB)))
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.message").value("idempotency key already used with a different request payload"));
+    }
+
     @Test
     void givenExpiredJwt_whenGetUser_thenReturnsUnauthorized() throws Exception {
         mockMvc.perform(post("/api/users")
